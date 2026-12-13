@@ -1,0 +1,7 @@
+# Avoid reload loops when the app writes persisted settings under .ledgerai_data/
+[server]
+folderWatchBlacklist = [".venv", ".ledgerai_data", "__pycache__"]
+fileWatcherType = "auto"
+
+[browser]
+serverAddress = "localhost"
