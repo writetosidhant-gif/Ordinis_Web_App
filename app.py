@@ -88,8 +88,8 @@ import ai_assistant
 if not all(
     hasattr(ai_assistant, name)
     for name in (
-        "openrouter_chat_completion",
-        "openrouter_model",
+        "gemini_chat_completion",
+        "gemini_model",
         "generate_ledger_corrections",
         "heuristic_ledger_corrections",
         "heuristic_data_clarification_from_user_message",
@@ -114,8 +114,8 @@ from ai_assistant import (
     heuristic_ledger_corrections,
     is_data_correction_message,
     insights_from_advice,
-    openrouter_api_key,
-    openrouter_model,
+    gemini_api_key,
+    gemini_model,
     try_extract_data_clarification,
 )
 import volunteers
@@ -1054,15 +1054,15 @@ def _resolve_ledger_corrections(baseline_ledger: pd.DataFrame) -> list[dict[str,
 
 
 def _refresh_stale_ai_session() -> None:
-    """Drop cached Gemini-era errors after switching to OpenRouter."""
+    """Drop cached OpenRouter-era errors after switching to Gemini."""
     err = str(st.session_state.get("ai_last_error") or "")
-    if "gemini" in err.lower() or "google ai" in err.lower():
+    if "openrouter" in err.lower():
         st.session_state["ai_last_error"] = None
-    if openrouter_api_key() and st.session_state.get("ai_insights_fallback"):
-        if "gemini" in err.lower() or not err:
+    if gemini_api_key() and st.session_state.get("ai_insights_fallback"):
+        if "openrouter" in err.lower() or not err:
             st.session_state["ai_insights"] = None
             st.session_state["ai_insights_key"] = None
-            if openrouter_api_key():
+            if gemini_api_key():
                 st.session_state["ai_last_error"] = None
 
 
@@ -2362,7 +2362,7 @@ def _render_insights_fallback_panel() -> None:
         return
     st.warning(st.session_state["ai_last_error"])
     st.caption(
-        "Showing guidance from your uploaded numbers until OpenRouter responds successfully."
+        "Showing guidance from your uploaded numbers until Gemini responds successfully."
     )
     diag = ai_env_diagnostics()
     with st.expander("Why isn’t the AI connecting?"):
@@ -2371,13 +2371,13 @@ def _render_insights_fallback_panel() -> None:
             f"**Non-empty lines in saved file:** {diag['non_empty_lines']}  \n"
             f"**Variable names in saved file:** "
             f"{', '.join(diag['variable_names_in_file']) or '*(none)*'}  \n"
-            f"**Model:** `{diag.get('model', openrouter_model())}`  \n"
-            f"**OpenRouter key detected:** "
+            f"**Model:** `{diag.get('model', gemini_model())}`  \n"
+            f"**Gemini key detected:** "
             f"{'yes' if diag.get('api_key_detected') else '**no**'}"
         )
         if not diag.get("api_key_detected"):
             st.markdown(
-                "Add `OPENROUTER_API_KEY=...` to `.env`, save (**Cmd+S**), then use **Retry** below."
+                "Add `GEMINI_API_KEY=...` to `.env`, save (**Cmd+S**), then use **Retry** below."
             )
     if st.button("Retry AI connection", key="retry_gemini_insights"):
         st.session_state["ai_insights"] = None
@@ -2410,7 +2410,7 @@ def _page_insights(result: AnalysisResult | None) -> None:
     if needs_generation:
         st.markdown('<h1 class="page-title">AI Insights</h1>', unsafe_allow_html=True)
         st.markdown(
-            f'<p class="page-sub">Based on {period or "your data"} · OpenRouter ({openrouter_model()})</p>',
+            f'<p class="page-sub">Based on {period or "your data"} · Gemini ({gemini_model()})</p>',
             unsafe_allow_html=True,
         )
         with st.spinner("Generating insights from your data..."):
@@ -2425,7 +2425,7 @@ def _page_insights(result: AnalysisResult | None) -> None:
     with col_list:
         st.markdown('<h1 class="page-title">AI Insights</h1>', unsafe_allow_html=True)
         st.markdown(
-            f'<p class="page-sub">Based on {period or "your data"} · OpenRouter ({openrouter_model()})</p>',
+            f'<p class="page-sub">Based on {period or "your data"} · Gemini ({gemini_model()})</p>',
             unsafe_allow_html=True,
         )
         clarifications = _financial_clarifications()

@@ -1,4 +1,4 @@
-"""OpenRouter-powered insights and chat grounded in uploaded financial data."""
+"""Gemini-powered insights and chat grounded in uploaded financial data."""
 
 from __future__ import annotations
 
@@ -17,18 +17,18 @@ from financial_analysis import AnalysisResult, format_pct_change, ledger_categor
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(_ENV_PATH)
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-_FALLBACK_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-CHAT_MAX_OUTPUT_TOKENS = int(os.getenv("OPENROUTER_MAX_TOKENS", "8192"))
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+CHAT_MAX_OUTPUT_TOKENS = int(os.getenv("GEMINI_MAX_TOKENS", "8192"))
 
 
-def openrouter_model() -> str:
+def gemini_model() -> str:
     load_dotenv(_ENV_PATH, override=True)
-    model = os.getenv("OPENROUTER_MODEL", _FALLBACK_MODEL).strip()
+    model = os.getenv("GEMINI_MODEL", _FALLBACK_MODEL).strip()
     return model or _FALLBACK_MODEL
 
-_API_KEY_ENV_NAMES = ("OPENROUTER_API_KEY",)
-_API_KEY_ALIASES = frozenset({"openrouter_api_key"})
+_API_KEY_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+_API_KEY_ALIASES = frozenset({"gemini_api_key", "google_api_key"})
 
 
 @dataclass
@@ -46,7 +46,7 @@ class AIInsight:
     kpi_label: str
 
 
-class OpenRouterError(Exception):
+class GeminiError(Exception):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -71,12 +71,7 @@ def _read_env_file() -> dict[str, str]:
     return out
 
 
-def _looks_like_openrouter_key(value: str) -> bool:
-    v = value.strip()
-    return v.startswith("sk-or-") or v.startswith("or-v1-")
-
-
-def openrouter_api_key() -> str:
+def gemini_api_key() -> str:
     load_dotenv(_ENV_PATH, override=True)
     for name in _API_KEY_ENV_NAMES:
         key = _key_from_env(name)
@@ -87,19 +82,11 @@ def openrouter_api_key() -> str:
         if not value.strip():
             continue
         upper = key.upper()
-        if upper == "OPENROUTER_API_KEY" or key.lower() in _API_KEY_ALIASES:
+        if upper in _API_KEY_ENV_NAMES or key.lower() in _API_KEY_ALIASES:
             return value.strip()
     for key, value in os.environ.items():
         if key.lower() in _API_KEY_ALIASES and value.strip():
             return value.strip()
-    openai_val = _key_from_env("OPENAI_API_KEY")
-    if not openai_val:
-        for k, v in file_vals.items():
-            if k.upper() == "OPENAI_API_KEY":
-                openai_val = v
-                break
-    if openai_val and _looks_like_openrouter_key(openai_val):
-        return openai_val.strip()
     try:
         import streamlit as st
 
@@ -114,20 +101,18 @@ def openrouter_api_key() -> str:
 
 
 def get_ai_client() -> AIClient | None:
-    api_key = openrouter_api_key()
+    api_key = gemini_api_key()
     if not api_key:
         return None
-    return AIClient(api_key=api_key, model=openrouter_model())
+    return AIClient(api_key=api_key, model=gemini_model())
 
 
-# Backward-compatible names used by app.py
-gemini_api_key = openrouter_api_key
 get_gemini_client = get_ai_client
 
 
 def ai_env_diagnostics() -> dict[str, object]:
     file_vals = _read_env_file()
-    key = openrouter_api_key()
+    key = gemini_api_key()
     raw_lines = (
         _ENV_PATH.read_text(encoding="utf-8-sig").splitlines() if _ENV_PATH.is_file() else []
     )
@@ -139,7 +124,7 @@ def ai_env_diagnostics() -> dict[str, object]:
         "variable_names_in_file": list(file_vals.keys()),
         "api_key_detected": bool(key),
         "api_key_length": len(key),
-        "model": openrouter_model(),
+        "model": gemini_model(),
         "gemini_detected": bool(key),
         "gemini_key_length": len(key),
     }
@@ -149,21 +134,17 @@ gemini_env_diagnostics = ai_env_diagnostics
 
 
 def ai_setup_hint() -> str:
-    if openrouter_api_key():
+    if gemini_api_key():
         return ""
     file_keys = {k.upper() for k in _read_env_file()}
-    if "GEMINI_API_KEY" in file_keys or "GOOGLE_API_KEY" in file_keys:
+    if "OPENROUTER_API_KEY" in file_keys:
         return (
-            "This app uses OpenRouter, not Gemini. In .env replace GEMINI_API_KEY "
-            "with OPENROUTER_API_KEY=your_key from openrouter.ai, save, then restart Streamlit."
-        )
-    if "OPENAI_API_KEY" in file_keys:
-        return (
-            "Add OPENROUTER_API_KEY=your_key to .env (OpenRouter keys often start with sk-or-). "
-            "Save the file and restart Streamlit."
+            "This app uses Google AI Studio (Gemini), not OpenRouter. In .env replace "
+            "OPENROUTER_API_KEY with GEMINI_API_KEY=your_key from aistudio.google.com, "
+            "save, then restart Streamlit."
         )
     return (
-        "Add OPENROUTER_API_KEY=your_key to .env (from openrouter.ai), save, then restart Streamlit."
+        "Add GEMINI_API_KEY=your_key to .env (from Google AI Studio), save, then restart Streamlit."
     )
 
 
@@ -171,24 +152,29 @@ gemini_setup_hint = ai_setup_hint
 
 
 def ai_error_message(exc: Exception) -> str:
-    if isinstance(exc, OpenRouterError):
+    if isinstance(exc, GeminiError):
         text = str(exc).lower()
-        if exc.status_code in (401, 403) or "api key" in text or "auth" in text:
-            return "Invalid OpenRouter API key. Set OPENROUTER_API_KEY in your .env file."
-        if exc.status_code == 429 or "quota" in text or "rate" in text:
+        if (
+            exc.status_code in (401, 403)
+            or "api key" in text
+            or "permission" in text
+            or "unauth" in text
+        ):
+            return "Invalid Gemini API key. Set GEMINI_API_KEY in your .env file."
+        if exc.status_code == 429 or "quota" in text or "rate" in text or "resource_exhausted" in text:
             return (
-                "OpenRouter rate or quota limit reached. Wait a minute or check your "
-                "OpenRouter account credits and limits."
+                "Gemini rate or quota limit reached. Wait a minute or check your "
+                "Google AI Studio usage limits."
             )
         if exc.status_code == 404 or "not found" in text:
             return (
-                f"Model unavailable. Set OPENROUTER_MODEL in .env (current: {openrouter_model()})."
+                f"Model unavailable. Set GEMINI_MODEL in .env (current: {gemini_model()})."
             )
         return str(exc)
     if isinstance(exc, json.JSONDecodeError):
         return "The model returned an unreadable response. Try again."
     if isinstance(exc, requests.RequestException):
-        return f"Could not reach OpenRouter: {exc}"
+        return f"Could not reach Gemini: {exc}"
     return f"AI request failed: {exc}"
 
 
@@ -343,41 +329,93 @@ def _parse_json_object(raw: str) -> dict:
     return json.loads(text)
 
 
-def _openrouter_headers(api_key: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+def _gemini_contents(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Split chat messages into a Gemini system instruction and user/model turns."""
+    system_chunks: list[str] = []
+    contents: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role")
+        text = str(msg.get("content") or "").strip()
+        if not text:
+            continue
+        if role == "system":
+            system_chunks.append(text)
+            continue
+        gemini_role = "model" if role in ("assistant", "model") else "user"
+        if contents and contents[-1]["role"] == gemini_role:
+            contents[-1]["parts"][0]["text"] += "\n\n" + text
+        else:
+            contents.append({"role": gemini_role, "parts": [{"text": text}]})
+    while contents and contents[0]["role"] == "model":
+        contents.pop(0)
+    return "\n\n".join(system_chunks), contents
 
 
-def openrouter_chat_completion(
+def _text_from_gemini_response(body: dict[str, Any]) -> str:
+    candidates = body.get("candidates") or []
+    if not candidates:
+        feedback = body.get("promptFeedback") if isinstance(body, dict) else None
+        reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+        if reason:
+            raise GeminiError(f"Gemini blocked the request ({reason}).")
+        raise GeminiError("Gemini returned no candidates.")
+    content = candidates[0].get("content") or {}
+    parts = content.get("parts") or []
+    visible: list[str] = []
+    thoughts: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        chunk = str(part.get("text") or "").strip()
+        if not chunk:
+            continue
+        if part.get("thought"):
+            thoughts.append(chunk)
+        else:
+            visible.append(chunk)
+    text = "\n".join(visible).strip() or "\n".join(thoughts).strip()
+    if text:
+        return text
+    finish = candidates[0].get("finishReason")
+    raise GeminiError(f"Gemini returned an empty response ({finish or 'no text'}).")
+
+
+def gemini_chat_completion(
     messages: list[dict[str, Any]],
     *,
     api_key: str,
     model: str | None = None,
-    reasoning: bool = True,
     max_tokens: int = CHAT_MAX_OUTPUT_TOKENS,
+    json_mode: bool = False,
 ) -> dict[str, Any]:
-    model_id = model or openrouter_model()
+    model_id = (model or gemini_model()).strip()
+    system_instruction, contents = _gemini_contents(messages)
+    if not contents:
+        raise GeminiError("No user message to send to Gemini.")
+    generation_config: dict[str, Any] = {"maxOutputTokens": max_tokens}
+    if json_mode:
+        generation_config["responseMimeType"] = "application/json"
     payload: dict[str, Any] = {
-        "model": model_id,
-        "messages": messages,
-        "max_tokens": max_tokens,
+        "contents": contents,
+        "generationConfig": generation_config,
     }
-    if reasoning:
-        payload["reasoning"] = {"enabled": True}
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
     response = requests.post(
-        OPENROUTER_URL,
-        headers=_openrouter_headers(api_key),
+        f"{GEMINI_API_BASE}/{model_id}:generateContent",
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         data=json.dumps(payload),
         timeout=120,
     )
     try:
         body = response.json()
     except json.JSONDecodeError as exc:
-        raise OpenRouterError(
-            f"OpenRouter returned non-JSON (HTTP {response.status_code}).",
+        raise GeminiError(
+            f"Gemini returned non-JSON (HTTP {response.status_code}).",
             status_code=response.status_code,
         ) from exc
 
@@ -387,19 +425,15 @@ def openrouter_chat_completion(
             msg = str(err.get("message") or err)
         else:
             msg = str(err or body)
-        raise OpenRouterError(msg, status_code=response.status_code)
+        raise GeminiError(msg, status_code=response.status_code)
 
-    choices = body.get("choices") or []
-    if not choices:
-        raise OpenRouterError("OpenRouter returned no choices.")
-    message = choices[0].get("message") or {}
-    if not isinstance(message, dict):
-        raise OpenRouterError("OpenRouter returned an invalid message payload.")
-    return message
+    if not isinstance(body, dict):
+        raise GeminiError("Gemini returned an invalid response.")
+    return {"content": _text_from_gemini_response(body)}
 
 
 def _ui_messages_for_api(ui_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert stored chat history; preserve reasoning_details on assistant turns."""
+    """Convert stored chat history into user/assistant turns."""
     trimmed = list(ui_messages)
     while trimmed and trimmed[0].get("role") == "assistant":
         trimmed.pop(0)
@@ -408,10 +442,7 @@ def _ui_messages_for_api(ui_messages: list[dict[str, Any]]) -> list[dict[str, An
         role = msg.get("role")
         if role not in ("user", "assistant"):
             continue
-        entry: dict[str, Any] = {"role": role, "content": msg.get("content") or ""}
-        if role == "assistant" and msg.get("reasoning_details") is not None:
-            entry["reasoning_details"] = msg["reasoning_details"]
-        api_messages.append(entry)
+        api_messages.append({"role": role, "content": msg.get("content") or ""})
     return api_messages
 
 
@@ -432,12 +463,12 @@ def generate_ai_insights(
         {"role": "system", "content": _system_prompt()},
         {"role": "user", "content": prompt},
     ]
-    message = openrouter_chat_completion(
+    message = gemini_chat_completion(
         messages,
         api_key=client.api_key,
         model=model_id,
-        reasoning=True,
         max_tokens=4096,
+        json_mode=True,
     )
     raw = str(message.get("content") or "{}")
     data = _parse_json_object(raw)
@@ -465,7 +496,7 @@ def chat_with_financial_context(
     *,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Call the configured OpenRouter model; returns assistant message fields for storage."""
+    """Call the configured Gemini model; returns assistant message fields for storage."""
     model_id = model or client.model
     api_messages = [
         {
@@ -480,21 +511,16 @@ def chat_with_financial_context(
             "content": "Ask a question about your revenue, expenses, or trends.",
         }
 
-    message = openrouter_chat_completion(
+    message = gemini_chat_completion(
         api_messages,
         api_key=client.api_key,
         model=model_id,
-        reasoning=False,
         max_tokens=CHAT_MAX_OUTPUT_TOKENS,
     )
-    content = _assistant_text_from_openrouter_message(message)
+    content = str(message.get("content") or "").strip()
     if not content:
         content = "I couldn't generate a reply. Try rephrasing your question."
-
-    assistant: dict[str, Any] = {"role": "assistant", "content": content}
-    if message.get("reasoning_details") is not None:
-        assistant["reasoning_details"] = message["reasoning_details"]
-    return assistant
+    return {"role": "assistant", "content": content}
 
 
 def is_data_correction_message(user_message: str) -> bool:
@@ -532,27 +558,6 @@ def is_data_correction_message(user_message: str) -> bool:
     return any(p in low for p in patterns)
 
 
-def _assistant_text_from_openrouter_message(message: dict[str, Any]) -> str:
-    content = str(message.get("content") or "").strip()
-    if content:
-        return content
-    reasoning = message.get("reasoning")
-    if isinstance(reasoning, str) and reasoning.strip():
-        return reasoning.strip()
-    details = message.get("reasoning_details")
-    if isinstance(details, list):
-        parts: list[str] = []
-        for item in details:
-            if isinstance(item, dict):
-                chunk = item.get("text") or item.get("content") or ""
-                if chunk:
-                    parts.append(str(chunk).strip())
-        joined = "\n".join(p for p in parts if p).strip()
-        if joined:
-            return joined
-    return ""
-
-
 def heuristic_data_clarification_from_user_message(user_message: str) -> str | None:
     """Build a dashboard note from the user's words when the model JSON step fails."""
     if not is_data_correction_message(user_message):
@@ -579,7 +584,7 @@ def try_extract_data_clarification(
         '{"is_clarification": true, "note": "one concise third-person bullet"}\n'
         'or {"is_clarification": false, "note": ""}'
     )
-    message = openrouter_chat_completion(
+    message = gemini_chat_completion(
         [
             {"role": "system", "content": prompt},
             {
@@ -591,8 +596,8 @@ def try_extract_data_clarification(
         ],
         api_key=client.api_key,
         model=client.model,
-        reasoning=False,
         max_tokens=400,
+        json_mode=True,
     )
     raw = str(message.get("content") or "{}")
     try:
@@ -629,7 +634,7 @@ def generate_ledger_corrections(
         "Do not emit rules for categories already classified the way the user wants.\n"
         "If no actionable rule, return {\"corrections\": []}."
     )
-    message = openrouter_chat_completion(
+    message = gemini_chat_completion(
         [
             {"role": "system", "content": prompt},
             {
@@ -642,8 +647,8 @@ def generate_ledger_corrections(
         ],
         api_key=client.api_key,
         model=client.model,
-        reasoning=False,
         max_tokens=900,
+        json_mode=True,
     )
     raw = str(message.get("content") or "{}")
     try:
@@ -673,7 +678,7 @@ def generate_ledger_corrections(
 
 
 def heuristic_ledger_corrections(clarifications: list[str]) -> list[dict[str, str]]:
-    """Offline fallback when OpenRouter is unavailable."""
+    """Offline fallback when Gemini is unavailable."""
     import re
 
     out: list[dict[str, str]] = []
@@ -733,7 +738,7 @@ def generate_overview_adjustment(
     if not clarifications:
         return ""
     bullets = "\n".join(f"- {n}" for n in clarifications)
-    message = openrouter_chat_completion(
+    message = gemini_chat_completion(
         [
             {"role": "system", "content": _system_prompt()},
             {
@@ -750,7 +755,6 @@ def generate_overview_adjustment(
         ],
         api_key=client.api_key,
         model=client.model,
-        reasoning=False,
         max_tokens=600,
     )
     return str(message.get("content") or "").strip()
