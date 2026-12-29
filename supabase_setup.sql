@@ -190,6 +190,7 @@ declare
   user_email text;
   user_name text;
 begin
+  -- RETURNS TABLE columns named id/name would otherwise clash with table columns.
   if auth.uid() is null then
     raise exception 'Sign in before joining an organization.';
   end if;
@@ -210,7 +211,7 @@ begin
 
   insert into public.users (id, name, email)
   values (auth.uid(), user_name, user_email)
-  on conflict (id) do update
+  on conflict on constraint users_pkey do update
     set email = excluded.email,
         name = coalesce(nullif(public.users.name, ''), excluded.name),
         updated_at = timezone('utc'::text, now());
