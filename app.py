@@ -58,6 +58,22 @@ from kpi_ranges import (
     slice_ledger_by_dates,
 )
 import upload_store
+import supabase_client
+
+# Streamlit re-runs app.py without reloading helper modules; refresh if code is stale.
+if not all(
+    hasattr(supabase_client, name)
+    for name in (
+        "is_configured",
+        "sign_in",
+        "sign_up",
+        "restore_session",
+        "sign_out",
+        "load_profile",
+        "_email_already_registered",
+    )
+):
+    supabase_client = importlib.reload(supabase_client)
 
 # Streamlit re-runs app.py without reloading helper modules; refresh if code is stale.
 if not all(
@@ -1095,6 +1111,10 @@ def _init_state() -> None:
         "volunteer_focus_date": date.today().isoformat(),
         "volunteer_calendar_view": "day",
         "app_admin_unlocked": False,
+        "auth_user": None,
+        "auth_access_token": "",
+        "auth_refresh_token": "",
+        "auth_profile": None,
         "kpi_apply_all": False,
         "show_kpi_range": False,
         "show_overview_range": False,
@@ -1472,12 +1492,142 @@ def _revenue_expense_chart(
     )
 
 
+def _auth_user() -> dict[str, Any] | None:
+    user = st.session_state.get("auth_user")
+    return user if isinstance(user, dict) and user.get("email") else None
+
+
+def _clear_auth_state() -> None:
+    st.session_state["auth_user"] = None
+    st.session_state["auth_access_token"] = ""
+    st.session_state["auth_refresh_token"] = ""
+    st.session_state["auth_profile"] = None
+    _lock_app_admin()
+
+
+def _store_auth_result(result: dict[str, Any]) -> None:
+    user = result.get("user") or {}
+    session = result.get("session") or {}
+    st.session_state["auth_user"] = user
+    st.session_state["auth_access_token"] = str(session.get("access_token") or "")
+    st.session_state["auth_refresh_token"] = str(session.get("refresh_token") or "")
+    profile = supabase_client.load_profile(str(user.get("email") or ""))
+    st.session_state["auth_profile"] = profile
+    if isinstance(profile, dict) and str(profile.get("role") or "").lower() == "admin":
+        _unlock_app_admin()
+
+
+def _restore_auth_session() -> None:
+    if _auth_user():
+        return
+    access = str(st.session_state.get("auth_access_token") or "")
+    refresh = str(st.session_state.get("auth_refresh_token") or "")
+    if not access or not refresh or not supabase_client.is_configured():
+        return
+    restored = supabase_client.restore_session(access, refresh)
+    if restored:
+        _store_auth_result(restored)
+    else:
+        st.session_state["auth_user"] = None
+        st.session_state["auth_access_token"] = ""
+        st.session_state["auth_refresh_token"] = ""
+        st.session_state["auth_profile"] = None
+
+
+def _page_login() -> None:
+    st.markdown(
+        """
+        <style>
+        [data-testid="stSidebar"] { display: none; }
+        .block-container { max-width: 520px; padding-top: 4.5rem; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f'<p class="brand-title">{APP_NAME}</p>'
+        '<p class="brand-sub">Operations assistant</p>',
+        unsafe_allow_html=True,
+    )
+    st.markdown('<h1 class="page-title">Sign in</h1>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="page-sub">Use your organization account to open Ordinis.</p>',
+        unsafe_allow_html=True,
+    )
+
+    if not supabase_client.is_configured():
+        st.error(
+            "Supabase is not configured. Add `SUPABASE_URL` and `SUPABASE_KEY` to `.env`, "
+            "then restart Streamlit."
+        )
+        return
+
+    sign_in_tab, sign_up_tab = st.tabs(
+        ["Sign in", "Create account"],
+        key="login_tabs",
+    )
+
+    with sign_in_tab:
+        with st.form("ordinis_sign_in"):
+            email = st.text_input("Email", placeholder="you@organization.org")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+        if submitted:
+            if not email.strip() or not password:
+                st.error("Enter your email and password.")
+            else:
+                try:
+                    result = supabase_client.sign_in(email, password)
+                    _store_auth_result(result)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+    with sign_up_tab:
+        with st.form("ordinis_sign_up"):
+            name = st.text_input("Name", placeholder="Jordan Lee")
+            email = st.text_input("Email", placeholder="you@organization.org", key="signup_email")
+            password = st.text_input("Password", type="password", key="signup_password")
+            confirm = st.text_input("Confirm password", type="password")
+            submitted = st.form_submit_button(
+                "Create account", type="primary", use_container_width=True
+            )
+        if submitted:
+            if not name.strip() or not email.strip() or not password:
+                st.error("Enter your name, email, and password.")
+            elif password != confirm:
+                st.error("Passwords do not match.")
+            elif len(password) < 6:
+                st.error("Use a password with at least 6 characters.")
+            else:
+                try:
+                    result = supabase_client.sign_up(email, password, name)
+                    if result.get("needs_confirmation"):
+                        st.success("Account created. Check your email to confirm it, then sign in.")
+                    elif result.get("user") and result.get("session"):
+                        _store_auth_result(result)
+                        st.rerun()
+                    else:
+                        st.success("Account created. Sign in to continue.")
+                except Exception as exc:
+                    message = str(exc)
+                    if "already in use" in message.lower() or "already exists" in message.lower():
+                        st.error("This email is already in use for another account.")
+                    else:
+                        st.error(message)
+
+
 def _sidebar_nav() -> None:
     with st.sidebar:
         st.markdown(
             f'<p class="brand-title">{APP_NAME}</p><p class="brand-sub">Operations assistant</p>',
             unsafe_allow_html=True,
         )
+        user = _auth_user()
+        if user:
+            label = str(user.get("name") or user.get("email") or "Signed in")
+            st.caption(label)
+            st.caption(str(user.get("email") or ""))
         st.markdown("<div style='height:1.5rem'></div>", unsafe_allow_html=True)
 
         if _is_app_admin():
@@ -1510,6 +1660,10 @@ def _sidebar_nav() -> None:
                 "<strong>Admin</strong> for coordinator access.</p>",
                 unsafe_allow_html=True,
             )
+        if st.button("Sign out", use_container_width=True, type="secondary"):
+            supabase_client.sign_out()
+            _clear_auth_state()
+            st.rerun()
 
 
 def _apply_pending_overview_ui_state() -> None:
@@ -3363,6 +3517,10 @@ def _page_volunteers() -> None:
 
 def main() -> None:
     _init_state()
+    _restore_auth_session()
+    if not _auth_user():
+        _page_login()
+        return
     _bootstrap_persisted_data()
     _sidebar_nav()
 
