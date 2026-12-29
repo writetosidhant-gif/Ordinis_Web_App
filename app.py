@@ -71,6 +71,13 @@ if not all(
         "sign_out",
         "load_profile",
         "_email_already_registered",
+        "apply_session",
+        "create_organization",
+        "join_organization",
+        "list_my_organizations",
+        "save_organization_schedule",
+        "schedule_from_org",
+        "upsert_profile",
     )
 ):
     supabase_client = importlib.reload(supabase_client)
@@ -939,11 +946,6 @@ def _bootstrap_persisted_data() -> None:
             "unit": stored_overview["unit"],
             "count": stored_overview["count"],
         }
-    if upload_store.volunteer_schedule_exists():
-        volunteer_data = upload_store.load_volunteer_schedule()
-        st.session_state["volunteer_categories"] = volunteer_data["categories"]
-        st.session_state["volunteer_time_slots"] = volunteer_data["time_slots"]
-        st.session_state["volunteer_shifts"] = volunteer_data["shifts"]
     if upload_store.chat_threads_exists():
         chat_store = upload_store.load_chat_threads()
         st.session_state["chat_threads"] = chat_store["threads"]
@@ -955,12 +957,80 @@ def _bootstrap_persisted_data() -> None:
                     break
 
 
+def _selected_org() -> dict[str, Any] | None:
+    org_id = st.session_state.get("selected_org_id")
+    for org in st.session_state.get("user_organizations") or []:
+        if isinstance(org, dict) and org.get("id") == org_id:
+            return org
+    return None
+
+
+def _apply_org_schedule(org: dict[str, Any] | None) -> None:
+    schedule = supabase_client.schedule_from_org(org)
+    if (
+        not schedule["categories"]
+        and not schedule["time_slots"]
+        and not schedule["shifts"]
+        and upload_store.volunteer_schedule_exists()
+        and not st.session_state.get("_migrated_local_schedule")
+    ):
+        local = upload_store.load_volunteer_schedule()
+        if local["categories"] or local["time_slots"] or local["shifts"]:
+            schedule = local
+            st.session_state["_migrated_local_schedule"] = True
+    st.session_state["volunteer_categories"] = schedule["categories"]
+    st.session_state["volunteer_time_slots"] = schedule["time_slots"]
+    st.session_state["volunteer_shifts"] = schedule["shifts"]
+    if org:
+        st.session_state["org_name"] = str(org.get("name") or "")
+        st.session_state["selected_org_id"] = org.get("id")
+        if st.session_state.get("_migrated_local_schedule"):
+            _persist_volunteer_schedule()
+            st.session_state["_migrated_local_schedule"] = False
+
+
+def _refresh_user_organizations(*, prefer_org_id: int | None = None) -> None:
+    orgs = supabase_client.list_my_organizations()
+    st.session_state["user_organizations"] = orgs
+    chosen = None
+    wanted = prefer_org_id if prefer_org_id is not None else st.session_state.get("selected_org_id")
+    for org in orgs:
+        if org.get("id") == wanted:
+            chosen = org
+            break
+    if chosen is None and orgs:
+        chosen = orgs[0]
+    if chosen is None:
+        st.session_state["selected_org_id"] = None
+        st.session_state["volunteer_categories"] = []
+        st.session_state["volunteer_time_slots"] = []
+        st.session_state["volunteer_shifts"] = []
+        return
+    _apply_org_schedule(chosen)
+
+
 def _persist_volunteer_schedule() -> None:
-    upload_store.save_volunteer_schedule(
-        list(st.session_state.get("volunteer_categories") or []),
-        list(st.session_state.get("volunteer_time_slots") or []),
-        list(st.session_state.get("volunteer_shifts") or []),
-    )
+    org = _selected_org()
+    categories = list(st.session_state.get("volunteer_categories") or [])
+    time_slots = list(st.session_state.get("volunteer_time_slots") or [])
+    shifts = list(st.session_state.get("volunteer_shifts") or [])
+    if org and org.get("id") is not None:
+        supabase_client.save_organization_schedule(
+            int(org["id"]),
+            categories,
+            time_slots,
+            shifts,
+        )
+        org["data"] = {
+            **(org.get("data") if isinstance(org.get("data"), dict) else {}),
+            "volunteer_schedule": {
+                "categories": categories,
+                "time_slots": time_slots,
+                "shifts": shifts,
+            },
+        }
+        return
+    upload_store.save_volunteer_schedule(categories, time_slots, shifts)
 
 
 def _invalidate_ai_cache() -> None:
@@ -1115,6 +1185,10 @@ def _init_state() -> None:
         "auth_access_token": "",
         "auth_refresh_token": "",
         "auth_profile": None,
+        "user_organizations": [],
+        "selected_org_id": None,
+        "created_org_join_code": "",
+        "created_org_name": "",
         "kpi_apply_all": False,
         "show_kpi_range": False,
         "show_overview_range": False,
@@ -1502,6 +1576,11 @@ def _clear_auth_state() -> None:
     st.session_state["auth_access_token"] = ""
     st.session_state["auth_refresh_token"] = ""
     st.session_state["auth_profile"] = None
+    st.session_state["user_organizations"] = []
+    st.session_state["selected_org_id"] = None
+    st.session_state["volunteer_categories"] = []
+    st.session_state["volunteer_time_slots"] = []
+    st.session_state["volunteer_shifts"] = []
     _lock_app_admin()
 
 
@@ -1511,17 +1590,43 @@ def _store_auth_result(result: dict[str, Any]) -> None:
     st.session_state["auth_user"] = user
     st.session_state["auth_access_token"] = str(session.get("access_token") or "")
     st.session_state["auth_refresh_token"] = str(session.get("refresh_token") or "")
-    profile = supabase_client.load_profile(str(user.get("email") or ""))
-    st.session_state["auth_profile"] = profile
-    if isinstance(profile, dict) and str(profile.get("role") or "").lower() == "admin":
-        _unlock_app_admin()
+    supabase_client.apply_session(
+        st.session_state["auth_access_token"],
+        st.session_state["auth_refresh_token"],
+    )
+    supabase_client.upsert_profile(
+        str(user.get("id") or ""),
+        str(user.get("email") or ""),
+        str(user.get("name") or ""),
+    )
+    pending = str(user.get("pending_join_code") or "").strip()
+    prefer_id = None
+    try:
+        if pending:
+            joined = supabase_client.join_organization(pending)
+            prefer_id = int(joined["id"])
+            user["pending_join_code"] = ""
+            st.session_state["auth_user"] = user
+        _refresh_user_organizations(prefer_org_id=prefer_id)
+    except Exception as exc:
+        st.session_state["org_load_error"] = str(exc)
+        st.session_state["user_organizations"] = []
+        st.session_state["selected_org_id"] = None
+    st.session_state["auth_profile"] = supabase_client.load_profile(str(user.get("email") or ""))
 
 
 def _restore_auth_session() -> None:
-    if _auth_user():
-        return
     access = str(st.session_state.get("auth_access_token") or "")
     refresh = str(st.session_state.get("auth_refresh_token") or "")
+    if _auth_user():
+        if access and refresh:
+            supabase_client.apply_session(access, refresh)
+        if not st.session_state.get("user_organizations"):
+            try:
+                _refresh_user_organizations()
+            except Exception as exc:
+                st.session_state["org_load_error"] = str(exc)
+        return
     if not access or not refresh or not supabase_client.is_configured():
         return
     restored = supabase_client.restore_session(access, refresh)
@@ -1539,7 +1644,7 @@ def _page_login() -> None:
         """
         <style>
         [data-testid="stSidebar"] { display: none; }
-        .block-container { max-width: 520px; padding-top: 4.5rem; }
+        .block-container { max-width: 560px; padding-top: 4.5rem; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1551,7 +1656,7 @@ def _page_login() -> None:
     )
     st.markdown('<h1 class="page-title">Sign in</h1>', unsafe_allow_html=True)
     st.markdown(
-        '<p class="page-sub">Use your organization account to open Ordinis.</p>',
+        '<p class="page-sub">Sign in, create a volunteer account, or register an organization.</p>',
         unsafe_allow_html=True,
     )
 
@@ -1562,8 +1667,8 @@ def _page_login() -> None:
         )
         return
 
-    sign_in_tab, sign_up_tab = st.tabs(
-        ["Sign in", "Create account"],
+    sign_in_tab, sign_up_tab, org_tab = st.tabs(
+        ["Sign in", "Create account", "Create organization"],
         key="login_tabs",
     )
 
@@ -1589,21 +1694,31 @@ def _page_login() -> None:
             email = st.text_input("Email", placeholder="you@organization.org", key="signup_email")
             password = st.text_input("Password", type="password", key="signup_password")
             confirm = st.text_input("Confirm password", type="password")
+            join_code = st.text_input(
+                "Organization code",
+                placeholder="8-character code from your organization",
+                key="signup_join_code",
+            )
             submitted = st.form_submit_button(
                 "Create account", type="primary", use_container_width=True
             )
         if submitted:
             if not name.strip() or not email.strip() or not password:
                 st.error("Enter your name, email, and password.")
+            elif not join_code.strip():
+                st.error("Enter the organization code you were given.")
             elif password != confirm:
                 st.error("Passwords do not match.")
             elif len(password) < 6:
                 st.error("Use a password with at least 6 characters.")
             else:
                 try:
-                    result = supabase_client.sign_up(email, password, name)
+                    result = supabase_client.sign_up(email, password, name, join_code)
                     if result.get("needs_confirmation"):
-                        st.success("Account created. Check your email to confirm it, then sign in.")
+                        st.success(
+                            "Account created. Check your email to confirm it, then sign in. "
+                            "You will join the organization after you sign in."
+                        )
                     elif result.get("user") and result.get("session"):
                         _store_auth_result(result)
                         st.rerun()
@@ -1615,6 +1730,46 @@ def _page_login() -> None:
                         st.error("This email is already in use for another account.")
                     else:
                         st.error(message)
+
+    with org_tab:
+        st.caption(
+            "Create an organization, then share the generated code with volunteers. "
+            "Admin emails become organization admins after those people sign in."
+        )
+        with st.form("ordinis_create_org"):
+            org_name = st.text_input("Organization name", placeholder="Community Kitchen")
+            admin_emails_raw = st.text_area(
+                "Admin email(s)",
+                placeholder="one email per line",
+                help="These emails can manage this organization's volunteer calendar after they sign in.",
+            )
+            submitted = st.form_submit_button(
+                "Create organization", type="primary", use_container_width=True
+            )
+        if submitted:
+            emails = [
+                part.strip()
+                for chunk in admin_emails_raw.replace(",", "\n").splitlines()
+                for part in [chunk]
+                if part.strip()
+            ]
+            if not org_name.strip():
+                st.error("Enter an organization name.")
+            elif not emails:
+                st.error("Add at least one admin email.")
+            else:
+                try:
+                    created = supabase_client.create_organization(org_name, emails)
+                    st.session_state["created_org_join_code"] = created["join_code"]
+                    st.session_state["created_org_name"] = created["name"]
+                except Exception as exc:
+                    st.error(str(exc))
+        if st.session_state.get("created_org_join_code"):
+            st.success(
+                f"{st.session_state.get('created_org_name') or 'Organization'} is ready. "
+                "Share this code with volunteers:"
+            )
+            st.code(str(st.session_state["created_org_join_code"]), language=None)
 
 
 def _sidebar_nav() -> None:
@@ -1628,6 +1783,34 @@ def _sidebar_nav() -> None:
             label = str(user.get("name") or user.get("email") or "Signed in")
             st.caption(label)
             st.caption(str(user.get("email") or ""))
+        orgs = [
+            org for org in (st.session_state.get("user_organizations") or []) if isinstance(org, dict)
+        ]
+        if orgs:
+            labels = {int(org["id"]): str(org.get("name") or f"Organization {org['id']}") for org in orgs}
+            current_id = st.session_state.get("selected_org_id")
+            options = list(labels.keys())
+            index = options.index(current_id) if current_id in options else 0
+            chosen = st.selectbox(
+                "Organization",
+                options,
+                index=index,
+                format_func=lambda org_id: labels.get(org_id, str(org_id)),
+                key="sidebar_org_select",
+            )
+            if chosen != current_id:
+                match = next((org for org in orgs if int(org["id"]) == int(chosen)), None)
+                _apply_org_schedule(match)
+                st.rerun()
+            with st.expander("Join another organization"):
+                extra_code = st.text_input("Organization code", key="join_another_org_code")
+                if st.button("Join", key="join_another_org_btn", use_container_width=True):
+                    try:
+                        joined = supabase_client.join_organization(extra_code)
+                        _refresh_user_organizations(prefer_org_id=int(joined["id"]))
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
         st.markdown("<div style='height:1.5rem'></div>", unsafe_allow_html=True)
 
         if _is_app_admin():
@@ -2901,6 +3084,13 @@ def _is_app_admin() -> bool:
     return False
 
 
+def _can_manage_volunteers() -> bool:
+    if _is_app_admin():
+        return True
+    org = _selected_org()
+    return bool(org and str(org.get("role") or "").lower() == "admin")
+
+
 def _unlock_app_admin() -> None:
     st.session_state["app_admin_unlocked"] = True
     st.session_state["volunteer_admin_unlocked"] = True
@@ -3415,7 +3605,10 @@ def _volunteer_admin_panel(
 
 
 def _page_volunteers() -> None:
-    st.markdown('<h1 class="page-title">Volunteer Calendar</h1>', unsafe_allow_html=True)
+    org = _selected_org()
+    org_label = str((org or {}).get("name") or "").strip()
+    title = f"{org_label} Volunteer Calendar" if org_label else "Volunteer Calendar"
+    st.markdown(f'<h1 class="page-title">{html.escape(title)}</h1>', unsafe_allow_html=True)
 
     focus_date = _volunteer_focus_date()
     week_start = monday_of(focus_date)
@@ -3472,30 +3665,14 @@ def _page_volunteers() -> None:
 
     with admin_tab:
         configured_pin = _volunteer_admin_pin()
-        if not configured_pin:
-            st.warning(
-                "Admin access is not configured. Add `VOLUNTEER_ADMIN_PIN=your_pin` to your `.env` file "
-                "and restart Streamlit."
-            )
-        elif not _is_app_admin():
-            st.markdown(
-                '<p class="page-sub">Coordinators: enter the admin PIN to unlock the full app '
-                "(finance dashboard, data upload, volunteer setup).</p>",
-                unsafe_allow_html=True,
-            )
-            with st.form("volunteer_admin_pin_form"):
-                pin_input = st.text_input("Admin PIN", type="password")
-                if st.form_submit_button("Unlock admin", type="primary"):
-                    if pin_input.strip() == configured_pin:
-                        _unlock_app_admin()
-                        st.rerun()
-                    else:
-                        st.error("Incorrect PIN.")
-        else:
-            st.success(
-                "Admin mode is on. Use the sidebar for Financial Overview, AI Insights, "
-                "Data Library, and Upload Data."
-            )
+        if _can_manage_volunteers():
+            if _is_app_admin():
+                st.success(
+                    "Admin mode is on. Use the sidebar for Financial Overview, AI Insights, "
+                    "Data Library, and Upload Data."
+                )
+            else:
+                st.success("Organization admin mode is on for this volunteer calendar.")
             st.markdown("<div style='height:0.75rem'></div>", unsafe_allow_html=True)
             _render_volunteer_calendar_nav_and_body(
                 key_prefix="vol_a_",
@@ -3513,6 +3690,59 @@ def _page_volunteers() -> None:
                 time_slots=time_slots,
                 shifts=shifts,
             )
+        elif not configured_pin:
+            st.warning(
+                "Admin access is not configured. Add `VOLUNTEER_ADMIN_PIN=your_pin` to your `.env` file "
+                "and restart Streamlit."
+            )
+        else:
+            st.markdown(
+                '<p class="page-sub">Coordinators: enter the admin PIN to unlock the full app '
+                "(finance dashboard, data upload, volunteer setup).</p>",
+                unsafe_allow_html=True,
+            )
+            with st.form("volunteer_admin_pin_form"):
+                pin_input = st.text_input("Admin PIN", type="password")
+                if st.form_submit_button("Unlock admin", type="primary"):
+                    if pin_input.strip() == configured_pin:
+                        _unlock_app_admin()
+                        st.rerun()
+                    else:
+                        st.error("Incorrect PIN.")
+
+
+def _page_join_organization() -> None:
+    st.markdown(
+        """
+        <style>
+        [data-testid="stSidebar"] { display: none; }
+        .block-container { max-width: 560px; padding-top: 4.5rem; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown('<h1 class="page-title">Join an organization</h1>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="page-sub">Enter the organization code you were given to see that group’s events.</p>',
+        unsafe_allow_html=True,
+    )
+    if st.session_state.get("org_load_error"):
+        st.error(str(st.session_state["org_load_error"]))
+    with st.form("join_org_after_login"):
+        code = st.text_input("Organization code", placeholder="8-character code")
+        submitted = st.form_submit_button("Join organization", type="primary", use_container_width=True)
+    if submitted:
+        try:
+            joined = supabase_client.join_organization(code)
+            st.session_state["org_load_error"] = None
+            _refresh_user_organizations(prefer_org_id=int(joined["id"]))
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
+    if st.button("Sign out", use_container_width=True):
+        supabase_client.sign_out()
+        _clear_auth_state()
+        st.rerun()
 
 
 def main() -> None:
@@ -3520,6 +3750,9 @@ def main() -> None:
     _restore_auth_session()
     if not _auth_user():
         _page_login()
+        return
+    if not _selected_org():
+        _page_join_organization()
         return
     _bootstrap_persisted_data()
     _sidebar_nav()

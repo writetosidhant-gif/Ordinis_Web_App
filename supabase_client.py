@@ -77,6 +77,7 @@ def _user_payload(user: Any) -> dict[str, Any] | None:
         "id": str(getattr(user, "id", "") or ""),
         "email": email,
         "name": name or email.split("@")[0],
+        "pending_join_code": str(metadata.get("pending_join_code") or "").strip().upper(),
     }
 
 
@@ -134,15 +135,29 @@ def _email_already_registered(user: Any) -> bool:
     return identities is not None and len(identities) == 0
 
 
-def sign_up(email: str, password: str, name: str) -> dict[str, Any]:
+def apply_session(access_token: str, refresh_token: str) -> None:
+    if access_token and refresh_token:
+        get_client().auth.set_session(access_token, refresh_token)
+
+
+def sign_up(
+    email: str,
+    password: str,
+    name: str,
+    join_code: str = "",
+) -> dict[str, Any]:
     client = get_client()
     cleaned_name = name.strip()
+    metadata = {"name": cleaned_name}
+    cleaned_code = join_code.strip().upper()
+    if cleaned_code:
+        metadata["pending_join_code"] = cleaned_code
     try:
         response = client.auth.sign_up(
             {
                 "email": email.strip(),
                 "password": password,
-                "options": {"data": {"name": cleaned_name}},
+                "options": {"data": metadata},
             }
         )
     except AuthError as exc:
@@ -152,6 +167,12 @@ def sign_up(email: str, password: str, name: str) -> dict[str, Any]:
         raise ValueError("This email is already in use for another account.")
     user = _user_payload(raw_user)
     session = _session_payload(getattr(response, "session", None))
+    pending = ""
+    metadata = getattr(raw_user, "user_metadata", None) or {}
+    if isinstance(metadata, dict):
+        pending = str(metadata.get("pending_join_code") or "").strip().upper()
+    if user is not None:
+        user["pending_join_code"] = pending or cleaned_code
     return {
         "user": user,
         "session": session,
@@ -187,6 +208,149 @@ def sign_out() -> None:
         return
 
 
+def _rpc_error_message(exc: Exception) -> str:
+    text = str(exc).strip() or exc.__class__.__name__
+    lowered = text.lower()
+    if "could not find the function" in lowered or "pgrst202" in lowered:
+        return "Organization setup is missing in Supabase. Run supabase_setup.sql in the SQL editor."
+    if "organization name is required" in lowered:
+        return "Enter an organization name."
+    if "at least one admin email" in lowered:
+        return "Add at least one admin email."
+    if "organization code is not valid" in lowered:
+        return "That organization code is not valid."
+    if "sign in before joining" in lowered:
+        return "Sign in before joining an organization."
+    return text
+
+
+def _rpc(name: str, params: dict[str, Any] | None = None) -> Any:
+    try:
+        response = get_client().rpc(name, params or {}).execute()
+    except Exception as exc:
+        raise ValueError(_rpc_error_message(exc)) from exc
+    return getattr(response, "data", None)
+
+
+def upsert_profile(user_id: str, email: str, name: str) -> None:
+    if not user_id or not email:
+        return
+    try:
+        get_client().table("users").upsert(
+            {
+                "id": user_id,
+                "email": email.strip().lower(),
+                "name": name.strip() or email.split("@")[0],
+            }
+        ).execute()
+    except Exception:
+        return
+
+
+def create_organization(name: str, admin_emails: list[str]) -> dict[str, Any]:
+    cleaned_emails = []
+    seen: set[str] = set()
+    for raw in admin_emails:
+        email = raw.strip().lower()
+        if not email or email in seen:
+            continue
+        seen.add(email)
+        cleaned_emails.append(email)
+    data = _rpc(
+        "create_organization",
+        {"p_name": name.strip(), "p_admin_emails": cleaned_emails},
+    )
+    row = data[0] if isinstance(data, list) and data else data
+    if not isinstance(row, dict) or not row.get("join_code"):
+        raise ValueError("Could not create the organization.")
+    return {
+        "id": int(row["id"]),
+        "name": str(row.get("name") or name).strip(),
+        "join_code": str(row["join_code"]).strip().upper(),
+    }
+
+
+def join_organization(join_code: str) -> dict[str, Any]:
+    data = _rpc("join_organization", {"p_join_code": join_code.strip().upper()})
+    row = data[0] if isinstance(data, list) and data else data
+    if not isinstance(row, dict) or row.get("id") is None:
+        raise ValueError("Could not join that organization.")
+    return {
+        "id": int(row["id"]),
+        "name": str(row.get("name") or "").strip(),
+        "role": str(row.get("role") or "member"),
+        "admin_emails": list(row.get("admin_emails") or []),
+        "data": row.get("data") if isinstance(row.get("data"), dict) else {},
+    }
+
+
+def list_my_organizations() -> list[dict[str, Any]]:
+    try:
+        memberships = (
+            get_client()
+            .table("organization_members")
+            .select("role, organization_id, organizations(id, name, admin_emails, data)")
+            .execute()
+        )
+    except Exception as exc:
+        raise ValueError(_rpc_error_message(exc)) from exc
+    rows = getattr(memberships, "data", None) or []
+    orgs: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        org = row.get("organizations")
+        if not isinstance(org, dict) or org.get("id") is None:
+            continue
+        orgs.append(
+            {
+                "id": int(org["id"]),
+                "name": str(org.get("name") or "").strip(),
+                "role": str(row.get("role") or "member"),
+                "admin_emails": list(org.get("admin_emails") or []),
+                "data": org.get("data") if isinstance(org.get("data"), dict) else {},
+            }
+        )
+    orgs.sort(key=lambda item: item["name"].lower())
+    return orgs
+
+
+def schedule_from_org(org: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
+    data = (org or {}).get("data") if isinstance(org, dict) else {}
+    raw = data.get("volunteer_schedule") if isinstance(data, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def _list(key: str) -> list[dict[str, Any]]:
+        val = raw.get(key)
+        if not isinstance(val, list):
+            return []
+        return [item for item in val if isinstance(item, dict)]
+
+    return {
+        "categories": _list("categories"),
+        "time_slots": _list("time_slots"),
+        "shifts": _list("shifts"),
+    }
+
+
+def save_organization_schedule(
+    org_id: int,
+    categories: list[dict[str, Any]],
+    time_slots: list[dict[str, Any]],
+    shifts: list[dict[str, Any]],
+) -> None:
+    _rpc(
+        "save_organization_schedule",
+        {
+            "p_org_id": int(org_id),
+            "p_categories": categories,
+            "p_time_slots": time_slots,
+            "p_shifts": shifts,
+        },
+    )
+
+
 def load_profile(email: str) -> dict[str, Any] | None:
     """Best-effort lookup of the public.users row for the signed-in email."""
     cleaned = email.strip()
@@ -196,7 +360,7 @@ def load_profile(email: str) -> dict[str, Any] | None:
         response = (
             get_client()
             .table("users")
-            .select("id, name, email, role, organization_id, data")
+            .select("id, name, email, data")
             .eq("email", cleaned)
             .limit(1)
             .execute()
